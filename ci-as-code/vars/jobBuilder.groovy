@@ -128,15 +128,15 @@ spec:
            jobDsl scriptText: jobDslScript.toString()
         }
 
-        stage('Creating Repositories in DockerHub') {
-                    withEnv(["REPO_LIST=${repoList}"
-                    ]) {
-                        container(name: 'build-utils', shell: '/bin/sh') {
-                            sh (script:'sh /tmp/scripts/create_repo.sh')
+        //stage('Creating Repositories in DockerHub') {
+          //          withEnv(["REPO_LIST=${repoList}"
+            //        ]) {
+              //          container(name: 'build-utils', shell: '/bin/sh') {
+                //            sh (script:'sh /tmp/scripts/create_repo.sh')
                            //sh (script:'echo \$REPO_LIST')
-                        }
-                    }
-        }
+                  //      }
+                   // }
+       // }
                 
 
     }
