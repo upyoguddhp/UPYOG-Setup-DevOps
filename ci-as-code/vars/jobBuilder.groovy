@@ -10,6 +10,7 @@ kind: Pod
 metadata:
   name: build-utils
 spec:
+  priorityClassName: ci-low
   containers:
   - name: build-utils
     image: egovio/build-utils:7-master-95e76687
