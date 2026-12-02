@@ -1,281 +1,324 @@
+
 import org.egov.jenkins.ConfigParser
 import org.egov.jenkins.models.BuildConfig
 import org.egov.jenkins.models.JobConfig
 
 import static org.egov.jenkins.ConfigParser.getCommonBasePath
 
-library 'ci-libs'
-
 def call(Map pipelineParams) {
-    podTemplate(yaml: """
-kind: Pod
-metadata:
-  name: kaniko
-spec:
-  serviceAccountName: jenkins
-  containers:
-  - name: kaniko
-    image: gcr.io/kaniko-project/executor:debug-v0.15.0
-    imagePullPolicy: IfNotPresent
-    command:
-    - /busybox/cat
-    tty: true
-    env:
-      - name: GIT_ACCESS_TOKEN
-        valueFrom:
-          secretKeyRef:
-            name: jenkins-credentials
-            key: gitReadAccessToken 
-      - name: token
-        valueFrom:
-          secretKeyRef:
-            name: jenkins-credentials
-            key: gitReadAccessToken             
-      - name: "GOOGLE_APPLICATION_CREDENTIALS"
-        value: "/var/run/secret/cloud.google.com/service-account.json"
-      - name: NEXUS_USERNAME
-        valueFrom:
-          secretKeyRef:
-            name: jenkins-credentials
-            key: nexusUsername                      
-      - name: NEXUS_PASSWORD
-        valueFrom:
-          secretKeyRef:
-            name: jenkins-credentials
-            key: nexusPassword                      
-      - name: CI_DB_USER
-        valueFrom:
-          secretKeyRef:
-            name: jenkins-credentials
-            key: ciDbUsername                      
-      - name: CI_DB_PWD
-        valueFrom:
-          secretKeyRef:
-            name: jenkins-credentials
-            key: ciDbpassword                      
-    volumeMounts:
-      - name: jenkins-docker-cfg
-        mountPath: /root/.docker
-      - name: kaniko-cache
-        mountPath: /cache  
-      - name: service-account
-        mountPath: /var/run/secret/cloud.google.com        
-    resources:
-      requests:
-        memory: "1792Mi"
-        cpu: "750m"
-      limits:
-        memory: "3828Mi"
-        cpu: "1500m"      
-  - name: git
-    image: docker.io/egovio/builder:2-64da60a1-version_script_update-NA
-    imagePullPolicy: IfNotPresent
-    command:
-    - cat
-    tty: true
-  - name: kubectl
-    image: bitnami/kubectl:latest
-    imagePullPolicy: IfNotPresent
-    command:
-      - cat
-    tty: true       
-  volumes:
-  - name: kaniko-cache
-    persistentVolumeClaim:
-      claimName: kaniko-cache-claim
-      readOnly: true      
-  - name: service-account
-    projected:
-      sources:
-      - secret:
-          name: jenkins-credentials
-          items:
-            - key: gcpServiceAccount
-              path: service-account.json   
-  - name: jenkins-docker-cfg
-    projected:
-      sources:
-      - secret:
-          name: jenkins-credentials
-          items:
-            - key: dockerConfigJson
-              path: config.json          
-"""
-    ) {
-        node(POD_LABEL) {
 
-            def scmVars
-            stage('Checkout Branch') {
-                scmVars = checkout([
-                    $class: 'GitSCM',
-                    branches: [[name: params.BRANCH]],
-                    userRemoteConfigs: [[
-                        url: scm.userRemoteConfigs[0].url,
-                        credentialsId: scm.userRemoteConfigs[0].credentialsId
-                    ]]
-                ])
+    node('docker-builder') {
+
+        def scmVars
+
+        String selectedBranch = params.BRANCH ?: 'origin/master'
+
+        String branchName = selectedBranch
+            .replaceFirst('^origin/', '')
+            .replaceFirst('^refs/heads/', '')
+
+        String branchTag = branchName.replaceAll("/", "-")
+
+        String REPO_NAME = env.REPO_NAME ?: "docker.io/upyoguddhp"
+
+        boolean noPushImage = (env.NO_PUSH ?: "false").toBoolean()
+
+        // ==========================================
+        // CHECKOUT APPLICATION SOURCE CODE
+        // ==========================================
+
+        stage('Checkout Branch') {
+
+            echo "Selected branch: ${branchName}"
+
+            scmVars = checkout([
+                $class: 'GitSCM',
+
+                branches: [[
+                    name: "refs/remotes/origin/${branchName}"
+                ]],
+
+                userRemoteConfigs: [[
+                    url: scm.userRemoteConfigs[0].url,
+
+                    credentialsId: scm.userRemoteConfigs[0].credentialsId,
+
+                    refspec: "+refs/heads/${branchName}:refs/remotes/origin/${branchName}"
+                ]],
+
+                extensions: [
+                    [
+                        $class: 'CloneOption',
+                        shallow: false,
+                        noTags: true,
+                        honorRefspec: true,
+                        timeout: 60
+                    ],
+                    [
+                        $class: 'CheckoutOption',
+                        timeout: 60
+                    ]
+                ]
+            ])
+        }
+
+        scmVars['BRANCH'] = branchTag
+
+        // ==========================================
+        // VERIFY DOCKER ENVIRONMENT
+        // ==========================================
+
+        stage('Verify Docker Environment') {
+
+            sh '''
+                set -e
+
+                echo "=== Git ==="
+                git --version
+
+                echo "=== Docker ==="
+                docker version
+
+                echo "=== Docker Engine ==="
+                docker info
+
+                echo "=== Version Scripts ==="
+
+                test -x /scripts/get_application_version.sh
+                test -x /scripts/get_folder_commit.sh
+            '''
+        }
+
+        // ==========================================
+        // READ SERVICE BUILD CONFIGURATION
+        // ==========================================
+
+        def yaml = readYaml file: pipelineParams.configFile
+
+        List<JobConfig> jobConfigs =
+            ConfigParser.parseConfig(yaml, env)
+
+        if (!jobConfigs) {
+            error("No matching build configuration found.")
+        }
+
+        List<String> builtImages = []
+
+        // ==========================================
+        // PROCESS SERVICE BUILD CONFIGURATIONS
+        // ==========================================
+
+        for (int i = 0; i < jobConfigs.size(); i++) {
+
+            JobConfig jobConfig = jobConfigs.get(i)
+
+            stage('Parse Latest Git Commit') {
+
+                withEnv([
+                    "BUILD_PATH=${jobConfig.getBuildConfigs().get(0).getWorkDir()}"
+                ]) {
+
+                    scmVars['VERSION'] = sh(
+                        script: '/scripts/get_application_version.sh "$BUILD_PATH"',
+                        returnStdout: true
+                    ).trim()
+
+                    scmVars['ACTUAL_COMMIT'] = sh(
+                        script: '/scripts/get_folder_commit.sh "$BUILD_PATH"',
+                        returnStdout: true
+                    ).trim()
+                }
+
+                echo "Branch  : ${scmVars.BRANCH}"
+                echo "Version : ${scmVars.VERSION}"
+                echo "Commit  : ${scmVars.ACTUAL_COMMIT}"
             }
 
-            scmVars['BRANCH'] = params.BRANCH.replaceAll("origin/", "").replaceAll("/", "-")
+            // ======================================
+            // BUILD SERVICE AND DATABASE IMAGES
+            // ======================================
 
-            String REPO_NAME = env.REPO_NAME ? env.REPO_NAME : "docker.io/upyoguddhp";         
-            String GCR_REPO_NAME = "asia.gcr.io/digit-egov";
-            def yaml = readYaml file: pipelineParams.configFile;
-            List<JobConfig> jobConfigs = ConfigParser.parseConfig(yaml, env);
-            String serviceCategory = null;
-            String buildNum = null;
-            String image = null;
-            String oldImage=null;
-            for(int i=0; i<jobConfigs.size(); i++){
-                JobConfig jobConfig = jobConfigs.get(i)
+            for (int j = 0;
+                 j < jobConfig.getBuildConfigs().size();
+                 j++) {
 
-                stage('Parse Latest Git Commit') {
-                    withEnv(["BUILD_PATH=${jobConfig.getBuildConfigs().get(0).getWorkDir()}",
-                             "PATH=alpine:$PATH"
-                    ]) {
-                        container(name: 'git', shell: '/bin/sh') {
-                            scmVars['VERSION'] = sh (script:
-                                    '/scripts/get_application_version.sh ${BUILD_PATH}',
-                                    returnStdout: true).trim()
-                            scmVars['ACTUAL_COMMIT'] = sh (script:
-                                    '/scripts/get_folder_commit.sh ${BUILD_PATH}',
-                                    returnStdout: true).trim()
-                            scmVars['BRANCH'] = params.BRANCH.replaceAll("origin/", "").replaceAll("/", "-")
-                        }
-                    }
+                BuildConfig buildConfig =
+                    jobConfig.getBuildConfigs().get(j)
+
+                String dockerFile = buildConfig.getDockerFile()
+
+                String buildContext = buildConfig.getContext()
+
+                String imageName = buildConfig.getImageName()
+
+                if (!fileExists(buildConfig.getWorkDir())) {
+                    error("Working directory not found: ${buildConfig.getWorkDir()}")
                 }
 
-                stage('Build with Kaniko') {
-                    withEnv(["PATH=/busybox:/kaniko:$PATH"
+                if (!fileExists(dockerFile)) {
+                    error("Dockerfile not found: ${dockerFile}")
+                }
+
+                if (!fileExists(buildContext)) {
+                    error("Build context not found: ${buildContext}")
+                }
+
+                String workDir = buildConfig.getWorkDir()
+                    .replaceFirst(
+                        getCommonBasePath(
+                            buildConfig.getWorkDir(),
+                            dockerFile
+                        ),
+                        "./"
+                    )
+
+                String image
+
+                if (branchName.equalsIgnoreCase("master")) {
+
+                    image = "${REPO_NAME}/${imageName}:v${scmVars.VERSION}-${scmVars.ACTUAL_COMMIT}-${env.BUILD_NUMBER}"
+
+                } else {
+
+                    image = "${REPO_NAME}/${imageName}:${branchTag}-${scmVars.ACTUAL_COMMIT}-${env.BUILD_NUMBER}"
+                }
+
+                stage("Build ${imageName}") {
+
+                    echo "======================================"
+                    echo "Image      : ${image}"
+                    echo "Dockerfile : ${dockerFile}"
+                    echo "Context    : ${buildContext}"
+                    echo "Work Dir   : ${workDir}"
+                    echo "NO_PUSH    : ${noPushImage}"
+                    echo "======================================"
+
+                    withEnv([
+                        "DOCKER_BUILDKIT=1",
+                        "IMAGE_NAME=${image}",
+                        "DOCKERFILE_PATH=${dockerFile}",
+                        "BUILD_CONTEXT=${buildContext}",
+                        "WORK_DIR=${workDir}",
+                        "NO_PUSH_IMAGE=${noPushImage}"
                     ]) {
-                        container(name: 'kaniko', shell: '/busybox/sh') {
 
-                            for(int j=0; j<jobConfig.getBuildConfigs().size(); j++){
-                                BuildConfig buildConfig = jobConfig.getBuildConfigs().get(j)
-                                echo "${buildConfig.getWorkDir()} ${buildConfig.getDockerFile()}"
-                                if( ! fileExists(buildConfig.getWorkDir()) || ! fileExists(buildConfig.getDockerFile()))
-                                    throw new Exception("Working directory / dockerfile does not exist!");
+                        withCredentials([
 
-                                // --- Inject env file into the Docker build context before Kaniko runs ---
-                                withCredentials([file(credentialsId: 'hp-udd-prod', variable: 'ENV_FILE')]) {
-                                    sh """
-                                        cp \$ENV_FILE ${buildConfig.getContext()}/.env
-                                    """
-                                }
-                                echo "Injected .env into ${buildConfig.getContext()}"
-                                // --- end injection ---
+                            usernamePassword(
+                                credentialsId: 'docker-creds',
+                                usernameVariable: 'DOCKER_USERNAME',
+                                passwordVariable: 'DOCKER_PASSWORD'
+                            ),
 
-                                String workDir = buildConfig.getWorkDir().replaceFirst(getCommonBasePath(buildConfig.getWorkDir(), buildConfig.getDockerFile()), "./")
-                                oldImage =  buildConfig.getImageName()
-                                if(scmVars.BRANCH.equalsIgnoreCase("master")) {
-                                  image = "${REPO_NAME}/${buildConfig.getImageName()}:v${scmVars.VERSION}-${scmVars.ACTUAL_COMMIT}-${env.BUILD_NUMBER}";
-                                  
-                                } else {
-                                  image = "${REPO_NAME}/${buildConfig.getImageName()}:${scmVars.BRANCH}-${scmVars.ACTUAL_COMMIT}-${env.BUILD_NUMBER}";
-                                } 
-                                serviceCategory = buildConfig.getServiceCategoryName();  // Dashboard
-                                buildNum = "${scmVars.VERSION}"; // Dashboard
-                                String noPushImage = env.NO_PUSH ? env.NO_PUSH : false;
-                                echo "ALT_REPO_PUSH ENABLED: ${ALT_REPO_PUSH}"
-                                 if(env.ALT_REPO_PUSH.equalsIgnoreCase("true")){
-                                  String gcr_image = "${GCR_REPO_NAME}/${buildConfig.getImageName()}:${env.BUILD_NUMBER}-${scmVars.BRANCH}-${scmVars.VERSION}-${scmVars.ACTUAL_COMMIT}";
-                                  sh """
-                                    echo \"Attempting to build image,  ${image}\"
-                                    /kaniko/executor -f `pwd`/${buildConfig.getDockerFile()} -c `pwd`/${buildConfig.getContext()} \
-                                    --build-arg WORK_DIR=${workDir} \
-                                    --build-arg token=\$GIT_ACCESS_TOKEN \
-                                    --build-arg nexusUsername=\$NEXUS_USERNAME \
-                                    --build-arg nexusPassword=\$NEXUS_PASSWORD \
-                                    --build-arg ciDbUsername=\$CI_DB_USER \
-                                    --build-arg ciDbpassword=\$CI_DB_PWD \
-                                    --cache=true --cache-dir=/cache \
-                                    --single-snapshot=true \
-                                    --snapshotMode=time \
-                                    --destination=${image} \
-                                    --destination=${gcr_image} \
-                                    --no-push=${noPushImage} \
-                                    --cache-repo=egovio/cache/cache
-                                  """  
-                                  echo "${image} and ${gcr_image} pushed successfully!!"                              
+                            string(
+                                credentialsId: 'git-access-token',
+                                variable: 'GIT_ACCESS_TOKEN'
+                            ),
+
+                            usernamePassword(
+                                credentialsId: 'nexus-credentials',
+                                usernameVariable: 'NEXUS_USERNAME',
+                                passwordVariable: 'NEXUS_PASSWORD'
+                            ),
+
+                            usernamePassword(
+                                credentialsId: 'ci-db-credentials',
+                                usernameVariable: 'CI_DB_USER',
+                                passwordVariable: 'CI_DB_PWD'
+                            ),
+
+                            file(
+                                credentialsId: 'hp-udd-prod',
+                                variable: 'ENV_FILE'
+                            )
+
+                        ]) {
+
+                            sh '''
+                                set -eu
+                                set +x
+
+                                export DOCKER_CONFIG=$(mktemp -d)
+
+                                ENV_TARGET="$BUILD_CONTEXT/.env"
+
+                                if [ -e "$ENV_TARGET" ]; then
+                                    echo "Existing .env found; refusing to overwrite"
+                                    rm -rf "$DOCKER_CONFIG"
+                                    exit 1
+                                fi
+
+                                cleanup() {
+                                    rm -f "$ENV_TARGET"
+                                    rm -rf "$DOCKER_CONFIG"
                                 }
-                                else{
-                                sh """
-                                    echo \"Attempting to build image,  ${image}\"
-                                    /kaniko/executor -f `pwd`/${buildConfig.getDockerFile()} -c `pwd`/${buildConfig.getContext()} \
-                                    --build-arg WORK_DIR=${workDir} \
-                                    --build-arg token=\$GIT_ACCESS_TOKEN \
-                                    --build-arg nexusUsername=\$NEXUS_USERNAME \
-                                    --build-arg nexusPassword=\$NEXUS_PASSWORD \
-                                    --build-arg ciDbUsername=\$CI_DB_USER \
-                                    --build-arg ciDbpassword=\$CI_DB_PWD \
-                                    --cache=true --cache-dir=/cache \
-                                    --single-snapshot=true \
-                                    --snapshotMode=time \
-                                    --destination=${image} \
-                                    --no-push=${noPushImage} \
-                                    --cache-repo=egovio/cache/cache
-                                """
-                                echo "${image} pushed successfully!"
-                                }
-                                                           
-                            }
+
+                                trap cleanup EXIT
+
+                                echo "Logging into Docker Hub"
+
+                                printf '%s' "$DOCKER_PASSWORD" | \
+                                    docker login \
+                                    --username "$DOCKER_USERNAME" \
+                                    --password-stdin
+
+                                cp "$ENV_FILE" "$ENV_TARGET"
+
+                                echo "Starting Docker Build"
+
+                                docker build \
+                                    --progress=plain \
+                                    --file "$DOCKERFILE_PATH" \
+                                    --build-arg WORK_DIR="$WORK_DIR" \
+                                    --build-arg token="$GIT_ACCESS_TOKEN" \
+                                    --build-arg nexusUsername="$NEXUS_USERNAME" \
+                                    --build-arg nexusPassword="$NEXUS_PASSWORD" \
+                                    --build-arg ciDbUsername="$CI_DB_USER" \
+                                    --build-arg ciDbpassword="$CI_DB_PWD" \
+                                    --tag "$IMAGE_NAME" \
+                                    "$BUILD_CONTEXT"
+
+                                echo "Docker build completed"
+
+                                if [ "$NO_PUSH_IMAGE" = "true" ]; then
+
+                                    echo "NO_PUSH enabled. Skipping Docker Hub push."
+
+                                else
+
+                                    echo "Pushing image: $IMAGE_NAME"
+
+                                    docker push "$IMAGE_NAME"
+
+                                    echo "Image pushed successfully"
+
+                                fi
+                            '''
                         }
                     }
+
+                    builtImages.add(image)
                 }
-              //   stage('Deploy Service') {
-              //     container(name: 'kaniko', shell: '/busybox/sh') {
-
-              //         script {
-
-              //             // Extract last part of image (after last /)
-              //             def imageNameOnly = image.tokenize('/').last()
-              //             // garbage-service-db:multi-cancellation-3a1432a040-10
-
-              //             def namePart = imageNameOnly.tokenize(':')[0]
-              //             def tagPart  = imageNameOnly.tokenize(':')[1]
-
-              //             // Remove -db suffix
-              //             def deployName = namePart.replaceAll(/-db$/, '')
-
-              //             // Build final image WITHOUT docker.io and WITHOUT -db
-              //             def finalImage = "upyoguddhp/${deployName}:${tagPart}"
-
-              //             echo "Deployment name: ${deployName}"
-              //             echo "Final image: ${finalImage}"
-
-              //             sh """
-              //                 set -e
-
-              //                 wget -O /busybox/kubectl \
-              //                   https://storage.googleapis.com/kubernetes-release/release/\$(wget -qO- https://storage.googleapis.com/kubernetes-release/release/stable.txt)/bin/linux/amd64/kubectl
-
-              //                 chmod +x /busybox/kubectl
-
-              //                 /busybox/kubectl set image deployment/${deployName} \
-              //                 ${deployName}=${finalImage} \
-              //                 -n egov
-
-              //                 /busybox/kubectl rollout status deployment/${deployName} \
-              //                 -n egov --timeout=180s
-              //             """
-              //         }
-              //     }
-              //  }
-               
-                // stage ("Update dashboard") {
-                //         environmentDashboard {
-                //             environmentName(scmVars.BRANCH)  
-                //             componentName(serviceCategory)
-                //             buildNumber(buildNum)
-                //             //buildJob(String buildJob)
-                //             //packageName(String packageName)
-                //             //addColumns(true)
-                //             //Date now = new Date()                                
-                //             //columns(String Date, now.format("yyMMdd.HHmm", TimeZone.getTimeZone('UTC'))) 
-                //     }    
-                // }    
             }
         }
-    }
 
+        // ==========================================
+        // BUILD SUMMARY
+        // ==========================================
+
+        stage('Build Summary') {
+
+            echo "======================================"
+            echo "BUILD COMPLETED SUCCESSFULLY"
+            echo "======================================"
+
+            for (String builtImage : builtImages) {
+                echo "${builtImage}"
+            }
+
+            echo "Total images built: ${builtImages.size()}"
+
+            sh 'docker system df'
+        }
+    }
 }
